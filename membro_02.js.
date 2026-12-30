@@ -1,11 +1,17 @@
 'use strict';
 
 // ============================================================================
-// MÓDULO 2 — PAINEL MEMBER — ADICIONAR SALDO, PIX AUTOMÁTICO, PAGAMENTOS
-// Dependências: pg, axios, qrcode (opcional para QR local)
-// Variáveis de ambiente: DATABASE_URL, PIX_PROVIDER, PIX_API_KEY, PIX_API_URL,
-//   PIX_WEBHOOK_SECRET, PIX_EXPIRATION_SECONDS (default 120),
-//   PIX_REMINDER_MINUTES (default 12), PIX_REMINDER_ENABLED (default true)
+// MÓDULO 2 — PAINEL MEMBER — ADICIONAR SALDO / PIX
+// Dependências: pg, axios (real PIX API)
+// Variáveis de ambiente:
+//   DATABASE_URL, DATABASE_SSL
+//   PIX_PROVIDER (mercado_pago | asaas | generic)
+//   PIX_API_KEY, PIX_API_URL
+//   PIX_WEBHOOK_SECRET (opcional — validação HMAC simples)
+//   PIX_EXPIRATION_SECONDS (default 120)
+//   PIX_REMINDER_MINUTES (default 12)
+//   PIX_REMINDER_ENABLED (default true)
+// Integração: Módulo 1 (bindM1)
 // ============================================================================
 
 const { Pool } = require('pg');
@@ -84,6 +90,7 @@ const M2_IDS = {
   MSG_CANCELLED: 'm2_msg_cancelled',
   MSG_REMINDER: 'm2_msg_reminder',
   MSG_EXPIRED: 'm2_msg_expired',
+  MSG_PIX_API_ERROR: 'm2_msg_pix_api_error',
 
   BTN_AMOUNT_PREFIX: 'm2_btn_amount_',
   BTN_CUSTOM_AMOUNT: 'm2_btn_custom_amount',
@@ -123,16 +130,14 @@ const M2_DEFAULT_CONFIG = {
         'O saldo será creditado automaticamente após a confirmação do pagamento.\n\n' +
         '⚠️ ADICIONE APENAS O QUE FOR USAR!\nNão realizamos reembolsos.\n\n' +
         '━━━━━━━━━━━━━━━━━━\n\n' +
-        '🆔 ID da Compra:\n{ID_DA_COMPRA}\n\n' +
-        '💰 Valor: {VALOR}\n\n' +
+        '🆔 ID da Compra: {ID_DA_COMPRA}\n' +
+        '💰 Valor: {VALOR}\n' +
         '📅 Vencimento: {DATA_VENCIMENTO}, às {HORA_VENCIMENTO}\n\n' +
         '━━━━━━━━━━━━━━━━━━\n\n' +
         '🔑 O código PIX foi enviado abaixo para facilitar o pagamento!',
     },
     [M2_IDS.MSG_PAYMENT_COPY]: {
-      body:
-        '📋 Seu código de pagamento está pronto.\n\nClique abaixo para copiar.\n\n' +
-        '`{CODIGO_PIX}`',
+      body: '📋 Seu código de pagamento está pronto.\n\nClique abaixo para copiar.',
     },
     [M2_IDS.MSG_PAYMENT_PENDING]: {
       title: '⚠️ PAGAMENTO PENDENTE!',
@@ -147,7 +152,7 @@ const M2_DEFAULT_CONFIG = {
         'Qual valor deseja recarregar?\n\n' +
         'Informe um valor entre R$ {MIN} e R$ {MAX}.\n\n' +
         'Digite o valor desejado abaixo.\n\n' +
-        '⏳ Aguardando sua resposta…\n\n{NOME_DA_LOJA}',
+        '⏳ Aguardando sua resposta…\n{NOME_DA_LOJA}',
     },
     [M2_IDS.MSG_INVALID_AMOUNT]: {
       body: '⚠️ Valor inválido.\n\nDigite um valor entre R$ {MIN} e R$ {MAX} ou envie /cancelar:',
@@ -160,13 +165,17 @@ const M2_DEFAULT_CONFIG = {
         '⚠️ PAGAMENTO NÃO IDENTIFICADO!\n\n' +
         'Percebemos que você não finalizou o pagamento de:\n\n' +
         '🛍️ Produto/Recarga: {NOME_SERVICO}\n💰 Valor: R$ {VALOR}\n🆔 ID: {ID_DO_PAGAMENTO}\n\n' +
-        'Deseja tentar novamente?\n\n{NOME_DA_LOJA}',
+        'Deseja tentar novamente?\n{NOME_DA_LOJA}',
     },
     [M2_IDS.MSG_EXPIRED]: {
       body: '⏰ O tempo para pagamento expirou. Você pode gerar uma nova cobrança quando quiser.',
     },
+    [M2_IDS.MSG_PIX_API_ERROR]: {
+      body: '❌ Não foi possível gerar o pagamento PIX agora. Tente novamente em instantes.',
+    },
   },
   buttons: {
+    [M2_IDS.BTN_CUSTOM_AMOUNT]: { name: '✏️ Digitar outro valor', type: 'quick_reply', active: true },
     [M2_IDS.BTN_CANCEL]: { name: '❌ Cancelar', type: 'quick_reply', action: 'cancel_topup', active: true },
     [M2_IDS.BTN_BACK_TO_MENU]: { name: '🏠 Menu Principal', type: 'quick_reply', action: 'back_main_menu', active: true },
     [M2_IDS.BTN_MENU_PIX]: { name: '💸 Menu PIX', type: 'quick_reply', action: 'open_pix_menu', active: true },
@@ -217,21 +226,17 @@ function invalidateConfigCache() {
 }
 
 // ----------------------------------------------------------------------------
-// HELPERS REUTILIZADOS DO MÓDULO 1
+// INTEGRAÇÃO COM MÓDULO 1
 // ----------------------------------------------------------------------------
 
 let _m1 = null;
-function bindM1(m1Module) {
-  _m1 = m1Module;
-}
-
+function bindM1(m1Module) { _m1 = m1Module; }
 function m1() {
-  if (!_m1) throw new Error('[M2] Módulo 1 não vinculado. Chame bindM1(require("./membro_01")) no bootstrap.');
+  if (!_m1) throw new Error('[M2] Módulo 1 não vinculado. Chame bindM1(require("./membro_01")).');
   return _m1;
 }
 
 const normalizeJid = (jid) => m1().normalizeJid(jid);
-const bareNumber = (jid) => m1().bareNumber(jid);
 const getUser = (jid) => m1().getUser(jid);
 const getState = (jid) => m1().getState(jid);
 const setState = (jid, module, state, data) => m1().setState(jid, module, state, data);
@@ -239,11 +244,11 @@ const safeSend = (sock, jid, payload) => m1().safeSend(sock, jid, payload);
 const renderTemplate = (tpl, vars) => m1().renderTemplate(tpl, vars);
 
 // ----------------------------------------------------------------------------
-// UTILITÁRIOS LOCAIS
+// UTILITÁRIOS
 // ----------------------------------------------------------------------------
 
 function formatBRL(value) {
-  return `R$ ${Number(value).toFixed(2).replace('.', ',')}`;
+  return `R$ ${Number(value || 0).toFixed(2).replace('.', ',')}`;
 }
 
 function formatDateTime(iso) {
@@ -268,43 +273,54 @@ function generateLocalId() {
 }
 
 // ----------------------------------------------------------------------------
-// PIX PROVIDER (abstração para diferentes gateways)
+// PIX PROVIDER — API REAL
 // ----------------------------------------------------------------------------
 
 async function createPixCharge({ paymentId, amount, description, expiresSeconds }) {
-  const provider = process.env.PIX_PROVIDER || 'generic';
+  const provider = (process.env.PIX_PROVIDER || '').toLowerCase();
   const apiKey = process.env.PIX_API_KEY;
   const apiUrl = process.env.PIX_API_URL;
-  if (!apiKey || !apiUrl) {
-    throw new Error('PIX_PROVIDER_API_KEY / PIX_PROVIDER_API_URL não configurados');
+
+  if (!provider || !apiKey || !apiUrl) {
+    throw new Error('PIX_PROVIDER, PIX_API_KEY e PIX_API_URL são obrigatórios.');
   }
 
-  if (provider === 'mercado_pago') {
+  if (provider === 'mercado_pago' || provider === 'mercadopago') {
     const body = {
       transaction_amount: Number(amount),
       description: description || `Recarga ${paymentId}`,
       external_reference: paymentId,
       date_of_expiration: new Date(Date.now() + expiresSeconds * 1000).toISOString(),
       payment_method_id: 'pix',
-      payer: { email: 'bot@example.com' },
+      payer: { email: 'bot@example.com', first_name: 'Cliente' },
     };
     const res = await axios.post(`${apiUrl}/v1/payments`, body, {
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': paymentId,
+      },
       timeout: 15000,
     });
-    const tx = res.data.point_of_interaction?.transaction_data;
+    const tx = res.data?.point_of_interaction?.transaction_data;
+    if (!tx?.qr_code) throw new Error('Mercado Pago não retornou qr_code.');
     return {
       providerPaymentId: String(res.data.id),
-      pixCode: tx?.qr_code,
-      qrCodeImage: tx?.qr_code_base64 ? `data:image/png;base64,${tx.qr_code_base64}` : null,
+      pixCode: tx.qr_code,
+      qrCodeImage: tx.qr_code_base64 ? `data:image/png;base64,${tx.qr_code_base64}` : null,
     };
   }
 
   if (provider === 'asaas') {
-    const res = await axios.post(
+    const customerRes = await axios.post(
+      `${apiUrl}/v3/customers`,
+      { name: 'Cliente Bot', cpfCnpj: '00000000000' },
+      { headers: { access_token: apiKey, 'Content-Type': 'application/json' }, timeout: 15000 }
+    );
+    const paymentRes = await axios.post(
       `${apiUrl}/v3/payments`,
       {
-        customer: paymentId,
+        customer: customerRes.data.id,
         billingType: 'PIX',
         value: Number(amount),
         dueDate: new Date(Date.now() + expiresSeconds * 1000).toISOString().slice(0, 10),
@@ -313,18 +329,21 @@ async function createPixCharge({ paymentId, amount, description, expiresSeconds 
       },
       { headers: { access_token: apiKey, 'Content-Type': 'application/json' }, timeout: 15000 }
     );
-    const qr = await axios.get(`${apiUrl}/v3/payments/${res.data.id}/pixQrCode`, {
-      headers: { access_token: apiKey },
-      timeout: 15000,
-    });
+    const qrRes = await axios.get(
+      `${apiUrl}/v3/payments/${paymentRes.data.id}/pixQrCode`,
+      { headers: { access_token: apiKey }, timeout: 15000 }
+    );
+    if (!qrRes.data?.payload) throw new Error('Asaas não retornou payload PIX.');
     return {
-      providerPaymentId: String(res.data.id),
-      pixCode: qr.data.payload,
-      qrCodeImage: qr.data.encodedImage ? `data:image/png;base64,${qr.data.encodedImage}` : null,
+      providerPaymentId: String(paymentRes.data.id),
+      pixCode: qrRes.data.payload,
+      qrCodeImage: qrRes.data.encodedImage
+        ? `data:image/png;base64,${qrRes.data.encodedImage}`
+        : null,
     };
   }
 
-  // Generic
+  // Generic — deve retornar { id, pix_code, qr_code_image }
   const res = await axios.post(
     `${apiUrl}/pix/charge`,
     {
@@ -333,12 +352,18 @@ async function createPixCharge({ paymentId, amount, description, expiresSeconds 
       description: description || `Recarga ${paymentId}`,
       expires_in: expiresSeconds,
     },
-    { headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, timeout: 15000 }
+    {
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      timeout: 15000,
+    }
   );
+  const data = res.data || {};
+  const pixCode = data.pix_code || data.qr_code || data.brcode || data.pixCopiaECola;
+  if (!pixCode) throw new Error('Provedor genérico não retornou código PIX.');
   return {
-    providerPaymentId: String(res.data.id || res.data.payment_id || paymentId),
-    pixCode: res.data.pix_code || res.data.qr_code || res.data.brcode,
-    qrCodeImage: res.data.qr_code_image || null,
+    providerPaymentId: String(data.id || data.payment_id || paymentId),
+    pixCode,
+    qrCodeImage: data.qr_code_image || (data.qr_code_base64 ? `data:image/png;base64,${data.qr_code_base64}` : null),
   };
 }
 
@@ -397,7 +422,6 @@ async function markPaymentPaid(paymentId, providerTxid) {
     );
     if (upd.rowCount === 0) { await client.query('ROLLBACK'); return null; }
 
-    // Crédito de saldo (compatível com o Módulo 3 que usará a mesma coluna users.balance)
     await client.query(
       `UPDATE users SET balance = COALESCE(balance, 0) + $1, updated_at = NOW()
        WHERE jid = $2`,
@@ -430,13 +454,14 @@ async function markPaymentExpired(paymentId) {
 }
 
 // ----------------------------------------------------------------------------
-// MENSAGENS E BOTÕES (RENDER)
+// MENSAGENS E BOTÕES
 // ----------------------------------------------------------------------------
 
 function buildPixMenuMessage(config) {
   const msg = config.messages[M2_IDS.MSG_MENU_PIX];
   const amounts = config.fixedAmounts || [];
   const buttons = [];
+
   for (const a of amounts) {
     buttons.push({
       name: 'quick_reply',
@@ -449,7 +474,7 @@ function buildPixMenuMessage(config) {
   buttons.push({
     name: 'quick_reply',
     buttonParamsJson: JSON.stringify({
-      display_text: config.buttons[M2_IDS.BTN_CUSTOM_AMOUNT]?.name || '✏️ Digitar outro valor',
+      display_text: config.buttons[M2_IDS.BTN_CUSTOM_AMOUNT].name,
       id: M2_IDS.BTN_CUSTOM_AMOUNT,
     }),
   });
@@ -461,7 +486,6 @@ function buildPixMenuMessage(config) {
     }),
   });
 
-  // WhatsApp limita botões quick_reply a 3; se houver mais, usar lista
   if (buttons.length > 3) {
     const rows = buttons.map((b) => {
       const p = JSON.parse(b.buttonParamsJson);
@@ -527,7 +551,7 @@ function buildInvalidAmountMessage(config) {
   };
 }
 
-function buildPaymentImageMessage(config, payment) {
+function buildPaymentImageText(config, payment) {
   const msg = config.messages[M2_IDS.MSG_PAYMENT_IMAGE];
   const { date, time } = formatDateTime(payment.expires_at);
   const vars = {
@@ -536,31 +560,33 @@ function buildPaymentImageMessage(config, payment) {
     VALOR: formatBRL(payment.amount),
     DATA_VENCIMENTO: date,
     HORA_VENCIMENTO: time,
-    CODIGO_PIX: payment.pix_code,
   };
   return renderTemplate(msg.body, vars);
 }
 
 function buildCopyPixMessage(config, payment) {
   const msg = config.messages[M2_IDS.MSG_PAYMENT_COPY];
-  const body = renderTemplate(msg.body, { CODIGO_PIX: payment.pix_code });
+  const copyButtonName = config.buttons[M2_IDS.BTN_COPY_PIX].name;
+
   return {
-    text: body,
+    text: `${msg.body}\n\n${payment.pix_code}`,
     footer: config.storeName,
-    interactive: {
-      header: { title: 'PIX Copia e Cola' },
-      body,
-      footer: config.storeName,
-      nativeFlow: {
-        buttons: [
-          {
-            type: 'cta_copy',
-            text: config.buttons[M2_IDS.BTN_COPY_PIX].name || '📋 Copiar código PIX',
-            code: payment.pix_code,
-          },
-        ],
+    interactiveButtons: [
+      {
+        name: 'cta_copy',
+        buttonParamsJson: JSON.stringify({
+          display_text: copyButtonName,
+          copy_code: payment.pix_code,
+        }),
       },
-    },
+      {
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: config.buttons[M2_IDS.BTN_BACK_TO_MENU].name,
+          id: M2_IDS.BTN_BACK_TO_MENU,
+        }),
+      },
+    ],
   };
 }
 
@@ -569,36 +595,36 @@ function buildPendingPaymentMessage(config, payment) {
   const vars = {
     ID_DO_PAGAMENTO: payment.id,
     VALOR_DO_PAGAMENTO: formatBRL(payment.amount),
-    CODIGO_PIX: payment.pix_code,
   };
   const body = renderTemplate(`${msg.title}\n\n${msg.body}`, vars);
+  const copyButtonName = config.buttons[M2_IDS.BTN_COPY_PIX].name;
+
   return {
-    text: body,
+    text: `${body}\n\n${payment.pix_code}`,
     footer: config.storeName,
-    interactive: {
-      header: { title: msg.title },
-      body,
-      footer: config.storeName,
-      nativeFlow: {
-        buttons: [
-          {
-            type: 'cta_copy',
-            text: config.buttons[M2_IDS.BTN_COPY_PIX].name || '📋 Copiar código PIX',
-            code: payment.pix_code,
-          },
-          {
-            type: 'quick_reply',
-            id: M2_IDS.BTN_MENU_PIX,
-            text: config.buttons[M2_IDS.BTN_MENU_PIX].name,
-          },
-          {
-            type: 'quick_reply',
-            id: M2_IDS.BTN_BACK_TO_MENU,
-            text: config.buttons[M2_IDS.BTN_BACK_TO_MENU].name,
-          },
-        ],
+    interactiveButtons: [
+      {
+        name: 'cta_copy',
+        buttonParamsJson: JSON.stringify({
+          display_text: copyButtonName,
+          copy_code: payment.pix_code,
+        }),
       },
-    },
+      {
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: config.buttons[M2_IDS.BTN_MENU_PIX].name,
+          id: M2_IDS.BTN_MENU_PIX,
+        }),
+      },
+      {
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: config.buttons[M2_IDS.BTN_BACK_TO_MENU].name,
+          id: M2_IDS.BTN_BACK_TO_MENU,
+        }),
+      },
+    ],
   };
 }
 
@@ -611,32 +637,69 @@ function buildReminderMessage(config, payment) {
     NOME_DA_LOJA: config.storeName,
   };
   const body = renderTemplate(msg.body, vars);
+  const buyAgainName = config.buttons[M2_IDS.BTN_BUY_AGAIN].name;
+
   return {
     text: body,
     footer: config.storeName,
-    interactive: {
-      header: { title: '⚠️ Pagamento pendente' },
-      body,
-      footer: config.storeName,
-      nativeFlow: {
-        buttons: [
-          {
-            type: 'flow',
-            text: config.buttons[M2_IDS.BTN_BUY_AGAIN].name || '🛒 Comprar Novamente',
-            flow_id: 'm2_buy_again_flow',
-            flow_cta: 'Abrir',
-            flow_action: 'navigate',
-            mode: 'published',
-          },
-          {
-            type: 'quick_reply',
-            id: M2_IDS.BTN_BACK_TO_MENU,
-            text: config.buttons[M2_IDS.BTN_BACK_TO_MENU].name,
-          },
-        ],
+    interactiveButtons: [
+      {
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: buyAgainName,
+          id: `${M2_IDS.BTN_BUY_AGAIN}_${payment.id}`,
+        }),
       },
-    },
+      {
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: config.buttons[M2_IDS.BTN_BACK_TO_MENU].name,
+          id: M2_IDS.BTN_BACK_TO_MENU,
+        }),
+      },
+    ],
   };
+}
+
+// ----------------------------------------------------------------------------
+// MENU PRINCIPAL (delegação ao Módulo 1)
+// ----------------------------------------------------------------------------
+
+async function sendMainMenu(sock, jid) {
+  const m1Mod = m1();
+  const config = await m1Mod.loadConfig();
+  const m1Ids = m1Mod.M1_IDS;
+  const msg = config.messages[m1Ids.MSG_MAIN_MENU];
+  const buttons = m1Mod.buildButtons(config, 'main_menu');
+
+  if (buttons.length > 3) {
+    const entries = Object.entries(config.buttons)
+      .filter(([, b]) => b && b.active !== false && Array.isArray(b.visibleIn) && b.visibleIn.includes('main_menu'))
+      .sort(([, a], [, b]) => (a.position || 0) - (b.position || 0));
+    const rows = entries.slice(0, 10).map(([id, b]) => ({
+      title: b.name,
+      rowId: id,
+      description: '',
+    }));
+    await m1Mod.safeSend(sock, jid, {
+      text: `${msg.title}\n\n${msg.body}`,
+      footer: config.storeName,
+      listMessage: {
+        title: msg.title,
+        description: msg.body,
+        buttonText: '📋 Ver Menu',
+        footerText: config.storeName,
+        sections: [{ title: 'Opções', rows }],
+      },
+    });
+  } else {
+    await m1Mod.safeSend(sock, jid, {
+      text: `${msg.title}\n\n${msg.body}`,
+      footer: config.storeName,
+      interactiveButtons: buttons,
+    });
+  }
+  await m1Mod.setState(jid, 'm1', 'main_menu');
 }
 
 // ----------------------------------------------------------------------------
@@ -646,11 +709,11 @@ function buildReminderMessage(config, payment) {
 async function openPixMenu(sock, jid) {
   const config = await loadConfig();
   await safeSend(sock, jid, buildPixMenuMessage(config));
-  await setState(jid, 'm2', 'pix_menu');
+  await setState(jid, 'm2', 'pix_menu', {});
 }
 
 // ----------------------------------------------------------------------------
-// FLUXO: SELECIONAR VALOR (fixo ou personalizado)
+// FLUXO: SELECIONAR VALOR
 // ----------------------------------------------------------------------------
 
 async function handleAmountSelected(sock, jid, amount) {
@@ -658,7 +721,7 @@ async function handleAmountSelected(sock, jid, amount) {
 
   if (!Number.isFinite(amount) || amount < config.minAmount || amount > config.maxAmount) {
     await safeSend(sock, jid, buildInvalidAmountMessage(config));
-    await setState(jid, 'm2', 'awaiting_custom_amount');
+    await setState(jid, 'm2', 'awaiting_custom_amount', {});
     return;
   }
 
@@ -673,8 +736,13 @@ async function handleAmountSelected(sock, jid, amount) {
 }
 
 async function generateAndSendPayment(sock, jid, amount, config) {
-  // Mensagem inicial "gerando"
-  await safeSend(sock, jid, { text: config.messages[M2_IDS.MSG_GENERATING].body });
+  let genMsgKey = null;
+  try {
+    const sent = await sock.sendMessage(jid, { text: config.messages[M2_IDS.MSG_GENERATING].body });
+    genMsgKey = sent?.key || null;
+  } catch (err) {
+    console.error('[M2] Falha ao enviar "gerando":', err.message);
+  }
 
   let charge;
   try {
@@ -686,17 +754,21 @@ async function generateAndSendPayment(sock, jid, amount, config) {
     });
   } catch (err) {
     console.error('[M2] Falha ao gerar PIX:', err.message);
-    await safeSend(sock, jid, {
-      text: '❌ Não foi possível gerar o pagamento agora. Tente novamente em instantes.',
-    });
+    if (genMsgKey) {
+      try {
+        await sock.sendMessage(jid, {
+          text: config.messages[M2_IDS.MSG_PIX_API_ERROR].body,
+          edit: genMsgKey,
+        });
+      } catch { /* ignore */ }
+    }
+    await safeSend(sock, jid, { text: config.messages[M2_IDS.MSG_PIX_API_ERROR].body });
     return;
   }
 
   if (!charge.pixCode) {
-    console.error('[M2] Provedor não retornou pixCode');
-    await safeSend(sock, jid, {
-      text: '❌ Provedor de pagamento não retornou o código PIX. Tente novamente.',
-    });
+    console.error('[M2] Provedor não retornou pixCode.');
+    await safeSend(sock, jid, { text: config.messages[M2_IDS.MSG_PIX_API_ERROR].body });
     return;
   }
 
@@ -719,28 +791,37 @@ async function generateAndSendPayment(sock, jid, amount, config) {
     return;
   }
 
-  await safeSend(sock, jid, { text: config.messages[M2_IDS.MSG_PAYMENT_SUCCESS].body });
+  if (genMsgKey) {
+    try {
+      await sock.sendMessage(jid, {
+        text: config.messages[M2_IDS.MSG_PAYMENT_SUCCESS].body,
+        edit: genMsgKey,
+      });
+    } catch {
+      await safeSend(sock, jid, { text: config.messages[M2_IDS.MSG_PAYMENT_SUCCESS].body });
+    }
+  } else {
+    await safeSend(sock, jid, { text: config.messages[M2_IDS.MSG_PAYMENT_SUCCESS].body });
+  }
+
+  const captionText = buildPaymentImageText(config, payment);
 
   if (payment.qr_code_image) {
     try {
       await sock.sendMessage(jid, {
         image: { url: payment.qr_code_image },
-        caption: buildPaymentImageMessage(config, payment),
+        caption: captionText,
       });
     } catch (err) {
       console.error('[M2] Falha ao enviar imagem QR:', err.message);
-      await safeSend(sock, jid, { text: buildPaymentImageMessage(config, payment) });
+      await safeSend(sock, jid, { text: captionText });
     }
   } else {
-    await safeSend(sock, jid, { text: buildPaymentImageMessage(config, payment) });
+    await safeSend(sock, jid, { text: captionText });
   }
 
-  // Mensagem com botão de cópia nativa
   await safeSend(sock, jid, buildCopyPixMessage(config, payment));
-
-  // Agendar lembrete
   await scheduleReminder(payment, config);
-
   await setState(jid, 'm2', 'awaiting_payment', { paymentId: payment.id });
 }
 
@@ -767,7 +848,7 @@ async function scheduleReminder(payment, config) {
 async function processDueReminders(sock) {
   const db = getPool();
   const res = await db.query(
-    `SELECT r.*, p.* FROM m2_reminders r
+    `SELECT r.payment_id, p.* FROM m2_reminders r
      JOIN m2_payments p ON p.id = r.payment_id
      WHERE r.sent = FALSE AND r.scheduled_at <= NOW()
        AND p.status = 'pending' AND p.expires_at > NOW()
@@ -785,7 +866,7 @@ async function processDueReminders(sock) {
 }
 
 // ----------------------------------------------------------------------------
-// EXPIRAÇÃO DE COBRANÇAS
+// EXPIRAÇÃO
 // ----------------------------------------------------------------------------
 
 async function processExpiredPayments(sock) {
@@ -809,13 +890,16 @@ async function processExpiredPayments(sock) {
 }
 
 // ----------------------------------------------------------------------------
-// WEBHOOK DE CONFIRMAÇÃO
+// WEBHOOK
 // ----------------------------------------------------------------------------
 
 async function handleWebhook(req, res, sock) {
   const secret = process.env.PIX_WEBHOOK_SECRET;
   if (secret) {
-    const sig = req.headers['x-webhook-signature'] || req.headers['x-signature'];
+    const sig =
+      req.headers['x-webhook-signature'] ||
+      req.headers['x-signature'] ||
+      req.headers['x-hub-signature'];
     if (!sig || sig !== secret) {
       console.warn('[M2] Webhook rejeitado: assinatura inválida');
       return res.status(401).json({ error: 'unauthorized' });
@@ -828,16 +912,17 @@ async function handleWebhook(req, res, sock) {
     payload?.payment?.id ||
     payload?.id ||
     payload?.paymentId;
-  const status = (
+  const status = String(
     payload?.data?.status ||
     payload?.payment?.status ||
     payload?.status ||
     ''
-  ).toString().toLowerCase();
+  ).toLowerCase();
 
-  const paidStates = ['approved', 'paid', 'received', 'confirmed', 'received_in_cash'];
+  const paidStates = ['approved', 'paid', 'received', 'confirmed', 'received_in_cash', 'completed'];
+
   if (!providerPaymentId || !paidStates.includes(status)) {
-    return res.status(200).json({ received: true });
+    return res.status(200).json({ received: true, ignored: true });
   }
 
   try {
@@ -848,7 +933,7 @@ async function handleWebhook(req, res, sock) {
     );
     if (sel.rows.length === 0) {
       console.warn('[M2] Webhook: pagamento não encontrado', providerPaymentId);
-      return res.status(200).json({ received: true });
+      return res.status(200).json({ received: true, notFound: true });
     }
     const payment = sel.rows[0];
     if (payment.status === 'paid') {
@@ -859,7 +944,11 @@ async function handleWebhook(req, res, sock) {
     if (updated) {
       const config = await loadConfig();
       await safeSend(sock, payment.jid, {
-        text: `✅ Pagamento confirmado!\n\n💰 Valor creditado: ${formatBRL(payment.amount)}\n🆔 ID: ${payment.id}\n\nSeu saldo foi atualizado.`,
+        text:
+          `✅ Pagamento confirmado!\n\n` +
+          `💰 Valor creditado: ${formatBRL(payment.amount)}\n` +
+          `🆔 ID: ${payment.id}\n\n` +
+          `Seu saldo foi atualizado.`,
         footer: config.storeName,
       });
     }
@@ -876,12 +965,12 @@ async function handleWebhook(req, res, sock) {
 
 async function handleButton(sock, msg, buttonId) {
   const jid = normalizeJid(msg.key.remoteJid);
-  if (!jid) return;
+  if (!jid) return false;
 
   if (buttonId === M2_IDS.BTN_CUSTOM_AMOUNT) {
     const config = await loadConfig();
     await safeSend(sock, jid, buildCustomAmountMessage(config));
-    await setState(jid, 'm2', 'awaiting_custom_amount');
+    await setState(jid, 'm2', 'awaiting_custom_amount', {});
     return true;
   }
 
@@ -900,14 +989,7 @@ async function handleButton(sock, msg, buttonId) {
   }
 
   if (buttonId === M2_IDS.BTN_BACK_TO_MENU) {
-    // Devolver ao Módulo 1
-    await setState(jid, 'm1', 'main_menu');
-    const m1Mod = m1();
-    if (typeof m1Mod.handleGrantedUser === 'function') {
-      const user = await getUser(jid);
-      const config = await loadConfig();
-      await m1Mod.handleGrantedUser(sock, jid, user, config);
-    }
+    await sendMainMenu(sock, jid);
     return true;
   }
 
@@ -916,34 +998,51 @@ async function handleButton(sock, msg, buttonId) {
     return true;
   }
 
+  if (buttonId.startsWith(`${M2_IDS.BTN_BUY_AGAIN}_`)) {
+    const paymentId = buttonId.slice(`${M2_IDS.BTN_BUY_AGAIN}_`.length);
+    try {
+      const db = getPool();
+      const res = await db.query('SELECT * FROM m2_payments WHERE id = $1', [paymentId]);
+      if (res.rows.length > 0) {
+        const oldPayment = res.rows[0];
+        // Encerrar a cobrança antiga para permitir nova
+        await markPaymentExpired(oldPayment.id);
+        await openPixMenu(sock, jid);
+        return true;
+      }
+    } catch (err) {
+      console.error('[M2] Erro ao reprocessar lembrete:', err.message);
+    }
+    await openPixMenu(sock, jid);
+    return true;
+  }
+
   return false;
 }
 
 // ----------------------------------------------------------------------------
-// PROCESSAMENTO DE TEXTO (valor personalizado)
+// TEXTO — VALOR PERSONALIZADO
 // ----------------------------------------------------------------------------
 
 async function handleText(sock, msg) {
   const jid = normalizeJid(msg.key.remoteJid);
   if (!jid) return false;
+
   const text = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || '').trim();
   if (!text) return false;
 
-  const state = await getState(jid);
-  if (!state || state.module !== 'm2') return false;
+  const state = await getState(jid).catch(() => null);
+  if (!state || state.module !== 'm2' || state.state !== 'awaiting_custom_amount') return false;
 
-  if (state.state !== 'awaiting_custom_amount') return false;
+  const config = await loadConfig();
 
   if (text.toLowerCase() === '/cancelar' || text.toLowerCase() === 'cancelar') {
-    const config = await loadConfig();
     await safeSend(sock, jid, { text: config.messages[M2_IDS.MSG_CANCELLED].body });
     await setState(jid, 'm1', 'main_menu');
     return true;
   }
 
   const amount = parseAmount(text);
-  const config = await loadConfig();
-
   if (amount === null || amount < config.minAmount || amount > config.maxAmount) {
     await safeSend(sock, jid, buildInvalidAmountMessage(config));
     return true;
@@ -954,41 +1053,8 @@ async function handleText(sock, msg) {
 }
 
 // ----------------------------------------------------------------------------
-// ENTRADA PÚBLICA
+// EXTRAÇÃO DE BOTÃO
 // ----------------------------------------------------------------------------
-
-let _initialized = false;
-
-async function init() {
-  if (_initialized) return;
-  await initSchema();
-  _initialized = true;
-  console.log('[M2] Módulo 2 inicializado.');
-}
-
-/**
- * Ponto de entrada para mensagens recebidas.
- * Retorna true se o módulo consumiu a mensagem.
- */
-async function onMessage(sock, msg) {
-  if (!msg?.key?.remoteJid) return false;
-  const jid = normalizeJid(msg.key.remoteJid);
-  if (!jid || !jid.endsWith('@s.whatsapp.net')) return false;
-  if (msg.key.fromMe) return false;
-
-  // Botões
-  const buttonId = extractButtonId(msg);
-  if (buttonId) {
-    const handled = await handleButton(sock, msg, buttonId);
-    if (handled) return true;
-  }
-
-  // Texto
-  const handledText = await handleText(sock, msg);
-  if (handledText) return true;
-
-  return false;
-}
 
 function extractButtonId(msg) {
   const m = msg?.message;
@@ -1008,6 +1074,37 @@ function extractButtonId(msg) {
 }
 
 // ----------------------------------------------------------------------------
+// ENTRADA PÚBLICA
+// ----------------------------------------------------------------------------
+
+let _initialized = false;
+
+async function init() {
+  if (_initialized) return;
+  await initSchema();
+  _initialized = true;
+  console.log('[M2] Módulo 2 inicializado.');
+}
+
+async function onMessage(sock, msg) {
+  if (!msg?.key?.remoteJid) return false;
+  const jid = normalizeJid(msg.key.remoteJid);
+  if (!jid || !jid.endsWith('@s.whatsapp.net')) return false;
+  if (msg.key.fromMe) return false;
+
+  const buttonId = extractButtonId(msg);
+  if (buttonId) {
+    const handled = await handleButton(sock, msg, buttonId);
+    if (handled) return true;
+  }
+
+  const handledText = await handleText(sock, msg);
+  if (handledText) return true;
+
+  return false;
+}
+
+// ----------------------------------------------------------------------------
 // EXPORTS
 // ----------------------------------------------------------------------------
 
@@ -1023,7 +1120,6 @@ module.exports = {
   openPixMenu,
   loadConfig,
   invalidateConfigCache,
-  // helpers
   getActivePendingPayment,
   createPaymentRecord,
   markPaymentPaid,
